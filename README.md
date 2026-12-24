@@ -8,6 +8,7 @@ MCP server.
 
 ## Project Structure
 
+```text
 genai-nexus-capstone2-Siva/
 ├── agent/
 ├── server/
@@ -19,6 +20,7 @@ genai-nexus-capstone2-Siva/
 ├── .env.example
 ├── .gitignore
 └── README.md
+```
 
 ## Requirements
 
