@@ -8,15 +8,16 @@ MCP server.
 
 ## Project Structure
 
-.
+genai-nexus-capstone2-Siva/
 ├── agent/
 ├── server/
-├── data/
 ├── eval/
+├── data/
 ├── chat.py
 ├── run_tasks.py
 ├── requirements.txt
 ├── .env.example
+├── .gitignore
 └── README.md
 
 ## Requirements
