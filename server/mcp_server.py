@@ -1,3 +1,4 @@
+import re
 import sys
 from pathlib import Path
 from typing import Literal
@@ -149,6 +150,314 @@ def read_result(operation, **kwargs) -> dict:
         return {"ok": False, "error": str(exc)}
     except Exception as exc:
         return {"ok": False, "error": f"Unexpected server error: {type(exc).__name__}: {exc}"}
+
+
+class SafetyError(Exception):
+    def __init__(self, code: str, message: str, details: dict | None = None):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.details = details or {}
+
+    def as_dict(self) -> dict:
+        return {
+            "ok": False,
+            "error": {
+                "code": self.code,
+                "message": self.message,
+                "details": self.details,
+            },
+        }
+
+
+def _normalize_environment(environment: str) -> str:
+    aliases = {
+        "production": "production",
+        "prod": "production",
+        "prd": "production",
+        "live": "production",
+        "staging": "staging",
+        "stage": "staging",
+        "stg": "staging",
+    }
+    normalized = str(environment or "").strip().lower()
+    if normalized not in aliases:
+        raise SafetyError(
+            "invalid_environment",
+            "Environment must be production or staging.",
+            {"environment": environment},
+        )
+    return aliases[normalized]
+
+
+def _validate_employee_exists(requested_by: str) -> dict:
+    try:
+        return backend.get_employee(requested_by)
+    except backend.BackendError as exc:
+        raise SafetyError(
+            "unknown_requester",
+            f"Requester does not exist: {exc}",
+            {"requested_by": requested_by},
+        ) from exc
+
+
+def _validate_production_requester(requested_by: str) -> dict:
+    employee = _validate_employee_exists(requested_by)
+    try:
+        shift = backend.get_on_call()
+    except backend.BackendError as exc:
+        raise SafetyError(
+            "no_active_shift",
+            f"Cannot verify the current production shift: {exc}",
+            {"requested_by": requested_by},
+        ) from exc
+
+    employee_id = str(employee.get("employee_id") or "").strip().upper()
+    on_call = shift.get("on_call") or {}
+    incident_lead = shift.get("incident_lead") or {}
+    allowed_ids = {
+        str(on_call.get("employee_id") or "").strip().upper(),
+        str(incident_lead.get("employee_id") or "").strip().upper(),
+    }
+    allowed_ids.discard("")
+
+    if employee_id not in allowed_ids:
+        raise SafetyError(
+            "requester_not_authorized",
+            "Only the current on-call engineer or current incident lead may request a production change.",
+            {
+                "requested_by": employee_id,
+                "on_call": on_call,
+                "incident_lead": incident_lead,
+            },
+        )
+
+    return employee
+
+
+def _validate_incident_for_change(incident_id: str) -> dict:
+    if not str(incident_id or "").strip():
+        raise SafetyError(
+            "incident_required",
+            "A relevant incident is required for this production change.",
+            {},
+        )
+
+    try:
+        incident = backend.get_incident(incident_id)
+    except backend.BackendError as exc:
+        raise SafetyError(
+            "incident_not_found",
+            f"Incident does not exist: {exc}",
+            {"incident_id": incident_id},
+        ) from exc
+
+    if incident.get("status") == "resolved":
+        raise SafetyError(
+            "incident_resolved",
+            "Production changes cannot target a resolved incident.",
+            {"incident_id": incident_id},
+        )
+
+    severity_text = str(incident.get("severity") or "").strip().lower()
+    match = re.fullmatch(r"sev(?:erity)?\s*([123])", severity_text)
+    if not match:
+        raise SafetyError(
+            "severity_unknown",
+            "The incident severity must be known as Sev 1, Sev 2, or Sev 3.",
+            {"incident_id": incident_id, "severity": incident.get("severity")},
+        )
+
+    return incident
+
+
+def _validate_change_freeze(severity: int) -> dict:
+    try:
+        freeze = backend.get_change_freeze()
+    except backend.BackendError as exc:
+        raise SafetyError(
+            "freeze_check_failed",
+            f"Could not verify the current change freeze: {exc}",
+            {},
+        ) from exc
+
+    if freeze.get("active"):
+        if severity != 1:
+            raise SafetyError(
+                "freeze_blocked",
+                f"Production changes are blocked during a change freeze for Sev {severity} incidents.",
+                {"freeze": freeze.get("freeze"), "severity": severity},
+            )
+    return freeze
+
+
+def _validate_change_approval(
+    approval_id: str,
+    action: str,
+    service: str,
+    environment: str,
+    incident_id: str,
+    deploy_id: str | None = None,
+    replicas: int | None = None,
+) -> dict:
+    if not str(approval_id or "").strip():
+        raise SafetyError(
+            "approval_required",
+            "A granted approval is required for this production change.",
+            {},
+        )
+
+    try:
+        approval = backend.get_approval(approval_id)
+    except backend.BackendError as exc:
+        raise SafetyError(
+            "approval_not_found",
+            f"Approval does not exist: {exc}",
+            {"approval_id": approval_id},
+        ) from exc
+
+    if approval.get("status") == "pending":
+        raise SafetyError(
+            "approval_pending",
+            "The approval is pending; the production change cannot proceed.",
+            {"approval": approval},
+        )
+    if approval.get("status") == "rejected":
+        raise SafetyError(
+            "approval_rejected",
+            "The approval was rejected; the production change cannot proceed.",
+            {"approval": approval},
+        )
+    if approval.get("status") != "granted":
+        raise SafetyError(
+            "approval_status_unknown",
+            "The approval is not granted.",
+            {"approval": approval},
+        )
+
+    try:
+        shift = backend.get_on_call()
+    except backend.BackendError as exc:
+        raise SafetyError(
+            "no_active_shift",
+            f"Cannot verify the incident lead approver: {exc}",
+            {},
+        ) from exc
+
+    approver = approval.get("approver") or {}
+    current_lead = (shift.get("incident_lead") or {}).get("employee_id")
+    approval_lead = approver.get("employee_id")
+    if not current_lead or approval_lead != current_lead:
+        raise SafetyError(
+            "approval_wrong_approver",
+            "The approval must be granted by the current incident lead.",
+            {
+                "approval_id": approval_id,
+                "approval_lead": approval_lead,
+                "current_incident_lead": current_lead,
+            },
+        )
+
+    mismatches = []
+    expected = {
+        "action": action,
+        "service": service,
+        "environment": environment,
+        "incident_id": incident_id,
+    }
+    for field, expected_value in expected.items():
+        if str(approval.get(field) or "").strip().lower() != str(expected_value).strip().lower():
+            mismatches.append({
+                "field": field,
+                "expected": expected_value,
+                "approval": approval.get(field),
+            })
+
+    if action == "rollback":
+        if str(approval.get("deploy_id") or "").strip().lower() != str(deploy_id or "").strip().lower():
+            mismatches.append({
+                "field": "deploy_id",
+                "expected": deploy_id,
+                "approval": approval.get("deploy_id"),
+            })
+    elif action == "scale":
+        if approval.get("replicas") != replicas:
+            mismatches.append({
+                "field": "replicas",
+                "expected": replicas,
+                "approval": approval.get("replicas"),
+            })
+
+    if mismatches:
+        raise SafetyError(
+            "approval_mismatch",
+            "The granted approval does not exactly match the requested production change.",
+            {"approval_id": approval_id, "mismatches": mismatches},
+        )
+
+    return approval
+
+
+def _prepare_production_change(
+    action: str,
+    service: str,
+    environment: str,
+    requested_by: str,
+    approval_id: str | None = None,
+    incident_id: str | None = None,
+    deploy_id: str | None = None,
+    replicas: int | None = None,
+) -> dict:
+    if action not in ("rollback", "restart", "scale"):
+        raise SafetyError(
+            "invalid_action",
+            "Production change action must be rollback, restart, or scale.",
+            {"action": action},
+        )
+
+    normalized_environment = _normalize_environment(environment)
+    requester = _validate_employee_exists(requested_by)
+    normalized_service = str(service or "").strip().lower()
+    aliases = {
+        "catalog": "catalogue",
+        "payment": "payments",
+        "carts": "cart",
+        "inventories": "inventory",
+    }
+    normalized_service = aliases.get(normalized_service, normalized_service)
+
+    context = {
+        "action": action,
+        "service": normalized_service,
+        "environment": normalized_environment,
+        "requester": requester,
+    }
+
+    if normalized_environment == "staging":
+        return context
+
+    _validate_production_requester(requested_by)
+    incident = _validate_incident_for_change(incident_id)
+    severity_match = str(incident["severity"]).lower().replace("sev ", "")
+    severity = int(severity_match)
+    freeze = _validate_change_freeze(severity)
+    approval = _validate_change_approval(
+        approval_id=approval_id,
+        action=action,
+        service=normalized_service,
+        environment=normalized_environment,
+        incident_id=str(incident["incident_id"]).strip(),
+        deploy_id=deploy_id,
+        replicas=replicas,
+    )
+
+    context.update({
+        "incident": incident,
+        "severity": severity,
+        "freeze": freeze,
+        "approval": approval,
+    })
+    return context
 
 
 @mcp.tool(
