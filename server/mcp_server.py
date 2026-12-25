@@ -1138,6 +1138,70 @@ def update_incident(
 
 
 @mcp.tool(
+    name="add_incident_note",
+    description=(
+        "Record a user-provided note on an existing incident. This does not perform an operational "
+        "change, approval, paging, or incident resolution."
+    ),
+    annotations=ToolAnnotations(
+        title="Add Incident Note",
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=False,
+        openWorldHint=False,
+    ),
+)
+def add_incident_note(
+    incident_id: str,
+    note: str,
+    requested_by: str,
+) -> dict:
+    try:
+        if not str(incident_id or "").strip():
+            raise SafetyError(
+                "incident_id_required",
+                "incident_id is required and cannot be empty.",
+                {},
+            )
+
+        normalized_note = str(note or "").strip()
+        if not normalized_note:
+            raise SafetyError(
+                "note_required",
+                "Note is required and cannot be empty or whitespace-only.",
+                {},
+            )
+
+        _validate_employee_exists(requested_by)
+
+        normalized_incident_id = str(incident_id).strip().upper()
+        try:
+            incident = backend.get_incident(normalized_incident_id)
+        except backend.BackendError as exc:
+            raise SafetyError(
+                "incident_not_found",
+                f"Incident does not exist: {exc}",
+                {"incident_id": normalized_incident_id},
+            ) from exc
+
+        result = backend.add_incident_note(
+            incident_id=str(incident["incident_id"]).strip(),
+            note=normalized_note,
+            requested_by=requested_by,
+        )
+        return {"ok": True, "result": result}
+    except SafetyError as exc:
+        return exc.as_dict()
+    except backend.BackendError as exc:
+        return {"ok": False, "error": str(exc)}
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error": f"Unexpected server error: {type(exc).__name__}: {exc}",
+        }
+
+
+@mcp.tool(
     name="request_approval",
     description=(
         "Create a production or staging change approval request. This tool only requests approval; "
