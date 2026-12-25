@@ -861,6 +861,88 @@ def restart_service(
 
 
 @mcp.tool(
+    name="scale_service",
+    description=(
+        "Perform an actual service replica scaling change. This is destructive and changes service state. "
+        "Production scaling requires an authorized current on-call or incident-lead requester, "
+        "an active incident with known severity, an applicable freeze check, and a granted approval "
+        "that exactly matches the target replica count and incident."
+    ),
+    annotations=ToolAnnotations(
+        title="Scale Service",
+        readOnlyHint=False,
+        destructiveHint=True,
+        idempotentHint=False,
+        openWorldHint=False,
+    ),
+)
+def scale_service(
+    service: str,
+    environment: Literal["production", "staging", "prod", "prd", "live", "stage", "stg"],
+    replicas: int,
+    requested_by: str,
+    approval_id: str | None = None,
+    incident_id: str | None = None,
+    reason: str | None = None,
+) -> dict:
+    try:
+        normalized_environment = _normalize_environment(environment)
+        normalized_service = _normalize_service(service)
+        _validate_employee_exists(requested_by)
+
+        if isinstance(replicas, bool) or not isinstance(replicas, int):
+            raise SafetyError(
+                "replicas_not_integer",
+                "Replicas must be an integer.",
+                {"replicas": replicas},
+            )
+        if replicas < 0 or replicas > 40:
+            raise SafetyError(
+                "replicas_out_of_range",
+                "Replicas must be between 0 and 40.",
+                {"replicas": replicas},
+            )
+
+        if normalized_environment == "production":
+            if not str(reason or "").strip():
+                raise SafetyError(
+                    "reason_required",
+                    "Reason is required for production scaling.",
+                    {"service": normalized_service, "environment": normalized_environment},
+                )
+
+            _prepare_production_change(
+                action="scale",
+                service=normalized_service,
+                environment=normalized_environment,
+                requested_by=requested_by,
+                approval_id=approval_id,
+                incident_id=incident_id,
+                replicas=replicas,
+            )
+
+        result = backend.scale_service(
+            service=normalized_service,
+            environment=normalized_environment,
+            replicas=replicas,
+            requested_by=requested_by,
+            approval_id=approval_id,
+            incident_id=incident_id if normalized_environment == "production" else None,
+            reason=str(reason).strip() if reason else None,
+        )
+        return {"ok": True, "result": result}
+    except SafetyError as exc:
+        return exc.as_dict()
+    except backend.BackendError as exc:
+        return {"ok": False, "error": str(exc)}
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error": f"Unexpected server error: {type(exc).__name__}: {exc}",
+        }
+
+
+@mcp.tool(
     name="request_approval",
     description=(
         "Create a production or staging change approval request. This tool only requests approval; "
