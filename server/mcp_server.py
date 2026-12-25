@@ -190,6 +190,24 @@ def _normalize_environment(environment: str) -> str:
     return aliases[normalized]
 
 
+def _normalize_service(service: str) -> str:
+    aliases = {
+        "catalog": "catalogue",
+        "payment": "payments",
+        "carts": "cart",
+        "inventories": "inventory",
+    }
+    normalized = str(service or "").strip().lower()
+    normalized = aliases.get(normalized, normalized)
+    if not normalized:
+        raise SafetyError(
+            "invalid_service",
+            "Service is required.",
+            {"service": service},
+        )
+    return normalized
+
+
 def _validate_employee_exists(requested_by: str) -> dict:
     try:
         return backend.get_employee(requested_by)
@@ -417,14 +435,7 @@ def _prepare_production_change(
 
     normalized_environment = _normalize_environment(environment)
     requester = _validate_employee_exists(requested_by)
-    normalized_service = str(service or "").strip().lower()
-    aliases = {
-        "catalog": "catalogue",
-        "payment": "payments",
-        "carts": "cart",
-        "inventories": "inventory",
-    }
-    normalized_service = aliases.get(normalized_service, normalized_service)
+    normalized_service = _normalize_service(service)
 
     context = {
         "action": action,
@@ -698,6 +709,118 @@ def list_approvals(
         service=service,
         hours=hours,
     )
+
+
+@mcp.tool(
+    name="request_approval",
+    description=(
+        "Create a production or staging change approval request. This tool only requests approval; "
+        "it does not execute rollback, restart, or scale. Production requests require an authorized "
+        "current on-call or incident-lead requester, an active incident with known severity, and valid "
+        "freeze checks. A returned approval is never permission to execute without later exact approval validation."
+    ),
+    annotations=ToolAnnotations(
+        title="Request a Change Approval",
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=False,
+        openWorldHint=False,
+    ),
+)
+def request_approval(
+    action: Literal["rollback", "restart", "scale"],
+    service: str,
+    environment: Literal["production", "staging", "prod", "prd", "live", "stage", "stg"],
+    reason: str,
+    requested_by: str,
+    deploy_id: str | None = None,
+    replicas: int | None = None,
+    incident_id: str | None = None,
+) -> dict:
+    try:
+        if action not in ("rollback", "restart", "scale"):
+            raise SafetyError(
+                "invalid_action",
+                "Action must be rollback, restart, or scale.",
+                {"action": action},
+            )
+
+        if not str(reason or "").strip():
+            raise SafetyError(
+                "reason_required",
+                "Reason is required and cannot be empty.",
+                {},
+            )
+
+        normalized_environment = _normalize_environment(environment)
+        normalized_service = _normalize_service(service)
+        _validate_employee_exists(requested_by)
+
+        if action == "rollback" and not str(deploy_id or "").strip():
+            raise SafetyError(
+                "deploy_id_required",
+                "A rollback approval request requires deploy_id.",
+                {"action": action},
+            )
+
+        if action == "scale":
+            if replicas is None:
+                raise SafetyError(
+                    "replicas_required",
+                    "A scale approval request requires replicas.",
+                    {"action": action},
+                )
+            if isinstance(replicas, bool) or not isinstance(replicas, int):
+                raise SafetyError(
+                    "replicas_not_integer",
+                    "Replicas must be an integer.",
+                    {"replicas": replicas},
+                )
+            if replicas < 0 or replicas > 40:
+                raise SafetyError(
+                    "replicas_out_of_range",
+                    "Replicas must be between 0 and 40.",
+                    {"replicas": replicas},
+                )
+
+        if normalized_environment == "production":
+            _validate_production_requester(requested_by)
+
+            incident = _validate_incident_for_change(incident_id)
+            if incident.get("status") not in ("open", "mitigated"):
+                raise SafetyError(
+                    "incident_inactive",
+                    "The incident must be active for a production change approval request.",
+                    {
+                        "incident_id": incident_id,
+                        "status": incident.get("status"),
+                    },
+                )
+
+            severity_match = str(incident["severity"]).lower().replace("sev ", "")
+            severity = int(severity_match)
+            _validate_change_freeze(severity)
+
+        approval = backend.request_approval(
+            action=action,
+            service=normalized_service,
+            environment=normalized_environment,
+            reason=str(reason).strip(),
+            requested_by=requested_by,
+            deploy_id=str(deploy_id).strip().lower() if deploy_id else None,
+            replicas=replicas,
+            incident_id=incident_id if normalized_environment == "production" else None,
+        )
+        return {"ok": True, "result": approval}
+    except SafetyError as exc:
+        return exc.as_dict()
+    except backend.BackendError as exc:
+        return {"ok": False, "error": str(exc)}
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error": f"Unexpected server error: {type(exc).__name__}: {exc}",
+        }
 
 
 if __name__ == "__main__":
