@@ -943,6 +943,78 @@ def scale_service(
 
 
 @mcp.tool(
+    name="open_incident",
+    description=(
+        "Record a new incident for an operational problem. This does not authorize or perform "
+        "a production change, grant approval, or resolve or update an existing incident."
+    ),
+    annotations=ToolAnnotations(
+        title="Open Incident",
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=False,
+        openWorldHint=False,
+    ),
+)
+def open_incident(
+    title: str,
+    severity: int | str,
+    service: str,
+    summary: str,
+    requested_by: str,
+    alert_id: str | None = None,
+    environment: Literal["production", "staging", "prod", "prd", "live", "stage", "stg"] = "production",
+) -> dict:
+    try:
+        if not str(title or "").strip():
+            raise SafetyError(
+                "title_required",
+                "Title is required and cannot be empty.",
+                {},
+            )
+        if not str(summary or "").strip():
+            raise SafetyError(
+                "summary_required",
+                "Summary is required and cannot be empty.",
+                {},
+            )
+
+        severity_text = str(severity).strip().lower()
+        severity_match = re.fullmatch(r"(?:sev(?:erity)?[-_ ]?)?([123])", severity_text)
+        if not severity_match:
+            raise SafetyError(
+                "invalid_severity",
+                "Severity must be exactly 1, 2, or 3.",
+                {"severity": severity},
+            )
+        normalized_severity = int(severity_match.group(1))
+
+        normalized_environment = _normalize_environment(environment)
+        normalized_service = _normalize_service(service)
+        _validate_employee_exists(requested_by)
+
+        result = backend.open_incident(
+            title=str(title).strip(),
+            severity=normalized_severity,
+            service=normalized_service,
+            summary=str(summary).strip(),
+            requested_by=requested_by,
+            alert_id=str(alert_id).strip() if alert_id else None,
+            environment=normalized_environment,
+        )
+        return {"ok": True, "result": result}
+    except SafetyError as exc:
+        return exc.as_dict()
+    except backend.BackendError as exc:
+        return {"ok": False, "error": str(exc)}
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error": f"Unexpected server error: {type(exc).__name__}: {exc}",
+        }
+
+
+@mcp.tool(
     name="request_approval",
     description=(
         "Create a production or staging change approval request. This tool only requests approval; "
