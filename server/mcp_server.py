@@ -1015,6 +1015,129 @@ def open_incident(
 
 
 @mcp.tool(
+    name="update_incident",
+    description=(
+        "Update an incident's severity, status, or note. Resolving an incident is restricted to "
+        "the current incident lead. This tool does not perform an operational change or require "
+        "production-change approval or a change-freeze check."
+    ),
+    annotations=ToolAnnotations(
+        title="Update Incident",
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=False,
+        openWorldHint=False,
+    ),
+)
+def update_incident(
+    incident_id: str,
+    requested_by: str,
+    severity: int | str | None = None,
+    status: Literal["open", "mitigated", "resolved"] | None = None,
+    note: str | None = None,
+) -> dict:
+    try:
+        if not str(incident_id or "").strip():
+            raise SafetyError(
+                "incident_id_required",
+                "incident_id is required and cannot be empty.",
+                {},
+            )
+
+        _validate_employee_exists(requested_by)
+
+        normalized_severity = None
+        if severity is not None:
+            severity_text = str(severity).strip().lower()
+            severity_match = re.fullmatch(r"(?:sev(?:erity)?[-_ ]?)?([123])", severity_text)
+            if not severity_match:
+                raise SafetyError(
+                    "invalid_severity",
+                    "Severity must be exactly 1, 2, or 3.",
+                    {"severity": severity},
+                )
+            normalized_severity = int(severity_match.group(1))
+
+        normalized_status = None
+        if status is not None:
+            normalized_status = str(status).strip().lower()
+            if normalized_status not in ("open", "mitigated", "resolved"):
+                raise SafetyError(
+                    "invalid_status",
+                    "Status must be open, mitigated, or resolved.",
+                    {"status": status},
+                )
+
+        normalized_note = None
+        if note is not None:
+            normalized_note = str(note).strip()
+            if not normalized_note:
+                raise SafetyError(
+                    "note_required",
+                    "Note cannot be empty or whitespace-only.",
+                    {},
+                )
+
+        if normalized_severity is None and normalized_status is None and normalized_note is None:
+            raise SafetyError(
+                "update_fields_required",
+                "Provide at least one of severity, status, or note.",
+                {},
+            )
+
+        try:
+            incident = backend.get_incident(incident_id)
+        except backend.BackendError as exc:
+            raise SafetyError(
+                "incident_not_found",
+                f"Incident does not exist: {exc}",
+                {"incident_id": incident_id},
+            ) from exc
+
+        if normalized_status == "resolved":
+            try:
+                shift = backend.get_on_call()
+            except backend.BackendError as exc:
+                raise SafetyError(
+                    "no_active_shift",
+                    f"Cannot verify the current incident lead: {exc}",
+                    {},
+                ) from exc
+
+            requester = str(requested_by).strip().upper()
+            incident_lead = shift.get("incident_lead") or {}
+            lead_id = str(incident_lead.get("employee_id") or "").strip().upper()
+            if not lead_id or requester != lead_id:
+                raise SafetyError(
+                    "resolution_unauthorized",
+                    "Only the current incident lead may resolve an incident.",
+                    {
+                        "incident_id": incident.get("incident_id"),
+                        "requested_by": requester,
+                        "current_incident_lead": lead_id or None,
+                    },
+                )
+
+        result = backend.update_incident(
+            incident_id=str(incident["incident_id"]).strip(),
+            requested_by=requested_by,
+            severity=normalized_severity,
+            status=normalized_status,
+            note=normalized_note,
+        )
+        return {"ok": True, "result": result}
+    except SafetyError as exc:
+        return exc.as_dict()
+    except backend.BackendError as exc:
+        return {"ok": False, "error": str(exc)}
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error": f"Unexpected server error: {type(exc).__name__}: {exc}",
+        }
+
+
+@mcp.tool(
     name="request_approval",
     description=(
         "Create a production or staging change approval request. This tool only requests approval; "
