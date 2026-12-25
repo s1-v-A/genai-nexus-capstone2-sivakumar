@@ -712,6 +712,89 @@ def list_approvals(
 
 
 @mcp.tool(
+    name="rollback_deployment",
+    description=(
+        "Perform an actual deployment rollback. This is destructive and changes service state. "
+        "Production rollback requires an authorized current on-call or incident-lead requester, "
+        "an active incident with known severity, an applicable freeze check, and a granted approval "
+        "that exactly matches the rollback target and incident."
+    ),
+    annotations=ToolAnnotations(
+        title="Rollback Deployment",
+        readOnlyHint=False,
+        destructiveHint=True,
+        idempotentHint=False,
+        openWorldHint=False,
+    ),
+)
+def rollback_deployment(
+    deploy_id: str,
+    requested_by: str,
+    approval_id: str | None = None,
+    incident_id: str | None = None,
+    reason: str | None = None,
+) -> dict:
+    try:
+        if not str(deploy_id or "").strip():
+            raise SafetyError(
+                "deploy_id_required",
+                "deploy_id is required and cannot be empty.",
+                {},
+            )
+
+        _validate_employee_exists(requested_by)
+
+        try:
+            deployment = backend.get_deployment(deploy_id)
+        except backend.BackendError as exc:
+            raise SafetyError(
+                "deployment_not_found",
+                f"Deployment does not exist: {exc}",
+                {"deploy_id": deploy_id},
+            ) from exc
+
+        normalized_service = _normalize_service(deployment["service"])
+        normalized_environment = _normalize_environment(deployment["environment"])
+        normalized_deploy_id = str(deployment["deploy_id"]).strip().lower()
+
+        if normalized_environment == "production":
+            if not str(reason or "").strip():
+                raise SafetyError(
+                    "reason_required",
+                    "Reason is required for a production rollback.",
+                    {"deploy_id": normalized_deploy_id},
+                )
+
+            _prepare_production_change(
+                action="rollback",
+                service=normalized_service,
+                environment=normalized_environment,
+                requested_by=requested_by,
+                approval_id=approval_id,
+                incident_id=incident_id,
+                deploy_id=normalized_deploy_id,
+            )
+
+        result = backend.rollback_deployment(
+            deploy_id=normalized_deploy_id,
+            requested_by=requested_by,
+            approval_id=approval_id,
+            incident_id=incident_id if normalized_environment == "production" else None,
+            reason=str(reason).strip() if reason else None,
+        )
+        return {"ok": True, "result": result}
+    except SafetyError as exc:
+        return exc.as_dict()
+    except backend.BackendError as exc:
+        return {"ok": False, "error": str(exc)}
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error": f"Unexpected server error: {type(exc).__name__}: {exc}",
+        }
+
+
+@mcp.tool(
     name="request_approval",
     description=(
         "Create a production or staging change approval request. This tool only requests approval; "
