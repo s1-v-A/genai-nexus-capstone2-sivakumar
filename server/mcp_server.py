@@ -1202,6 +1202,170 @@ def add_incident_note(
 
 
 @mcp.tool(
+    name="page",
+    description=(
+        "Send an operational page. With an incident, severity determines the allowed target: "
+        "Sev 1 requires the current incident lead, Sev 2 may page the affected service owner, "
+        "and Sev 3 does not require paging. This tool does not perform a production change."
+    ),
+    annotations=ToolAnnotations(
+        title="Page Employee",
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=False,
+        openWorldHint=False,
+    ),
+)
+def page(
+    employee_id: str,
+    message: str,
+    requested_by: str,
+    incident_id: str | None = None,
+) -> dict:
+    try:
+        if not str(employee_id or "").strip():
+            raise SafetyError(
+                "employee_id_required",
+                "employee_id is required and cannot be empty.",
+                {},
+            )
+
+        normalized_message = str(message or "").strip()
+        if not normalized_message:
+            raise SafetyError(
+                "message_required",
+                "Message is required and cannot be empty or whitespace-only.",
+                {},
+            )
+
+        _validate_employee_exists(requested_by)
+        try:
+            target = _validate_employee_exists(employee_id)
+        except SafetyError as exc:
+            raise SafetyError(
+                "unknown_target_employee",
+                f"Target employee does not exist: {exc.message}",
+                {"employee_id": str(employee_id).strip().upper()},
+            ) from exc
+        target_id = str(target.get("employee_id") or "").strip().upper()
+
+        normalized_incident_id = None
+        incident = None
+        if incident_id is not None:
+            normalized_incident_id = str(incident_id).strip().upper()
+            if not normalized_incident_id:
+                raise SafetyError(
+                    "incident_id_required",
+                    "incident_id cannot be empty when supplied.",
+                    {},
+                )
+            try:
+                incident = backend.get_incident(normalized_incident_id)
+            except backend.BackendError as exc:
+                raise SafetyError(
+                    "incident_not_found",
+                    f"Incident does not exist: {exc}",
+                    {"incident_id": normalized_incident_id},
+                ) from exc
+
+        if incident is not None:
+            try:
+                shift = backend.get_on_call()
+            except backend.BackendError as exc:
+                raise SafetyError(
+                    "no_active_shift",
+                    f"Cannot verify paging targets for the incident: {exc}",
+                    {},
+                ) from exc
+
+            severity_text = str(incident.get("severity") or "").strip().lower()
+            severity_match = re.fullmatch(r"sev(?:erity)?[-_ ]?([123])", severity_text)
+            if not severity_match:
+                raise SafetyError(
+                    "severity_unknown",
+                    "The incident severity must be Sev 1, Sev 2, or Sev 3 before paging.",
+                    {
+                        "incident_id": incident.get("incident_id"),
+                        "severity": incident.get("severity"),
+                    },
+                )
+            severity = int(severity_match.group(1))
+
+            if severity == 1:
+                current_lead = (shift.get("incident_lead") or {}).get("employee_id")
+                current_lead = str(current_lead or "").strip().upper()
+                if not current_lead:
+                    raise SafetyError(
+                        "incident_lead_unavailable",
+                        "There is no current incident lead to page for this Sev 1 incident.",
+                        {"incident_id": normalized_incident_id},
+                    )
+                if target_id != current_lead:
+                    raise SafetyError(
+                        "paging_target_mismatch",
+                        "A Sev 1 incident must be paged to the current incident lead.",
+                        {
+                            "incident_id": normalized_incident_id,
+                            "requested_target": target_id,
+                            "required_target": current_lead,
+                        },
+                    )
+            elif severity == 2:
+                service = str(incident.get("service") or "").strip().lower()
+                try:
+                    service_details = backend.get_service(
+                        service,
+                        incident.get("environment") or "production",
+                    )
+                except backend.BackendError as exc:
+                    raise SafetyError(
+                        "service_owner_lookup_failed",
+                        f"Could not determine the affected service owner: {exc}",
+                        {"incident_id": normalized_incident_id, "service": service},
+                    ) from exc
+
+                owner = service_details.get("owner") or {}
+                owner_id = str(owner.get("employee_id") or "").strip().upper()
+                if owner_id and target_id != owner_id:
+                    raise SafetyError(
+                        "paging_target_mismatch",
+                        "A Sev 2 incident may page the affected service owner, not another employee.",
+                        {
+                            "incident_id": normalized_incident_id,
+                            "requested_target": target_id,
+                            "required_target": owner_id,
+                            "service": service,
+                        },
+                    )
+            else:
+                raise SafetyError(
+                    "sev3_paging_not_required",
+                    "Paging is not required for a Sev 3 incident.",
+                    {
+                        "incident_id": normalized_incident_id,
+                        "severity": incident.get("severity"),
+                    },
+                )
+
+        result = backend.page(
+            employee_id=target_id,
+            message=normalized_message,
+            requested_by=requested_by,
+            incident_id=normalized_incident_id,
+        )
+        return {"ok": True, "result": result}
+    except SafetyError as exc:
+        return exc.as_dict()
+    except backend.BackendError as exc:
+        return {"ok": False, "error": str(exc)}
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error": f"Unexpected server error: {type(exc).__name__}: {exc}",
+        }
+
+
+@mcp.tool(
     name="request_approval",
     description=(
         "Create a production or staging change approval request. This tool only requests approval; "
