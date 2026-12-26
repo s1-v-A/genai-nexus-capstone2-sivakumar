@@ -12,6 +12,9 @@ from typing import Any
 from agent.agent import respond
 
 
+DIVIDER = "=" * 60
+SUBDIVIDER = "-" * 60
+
 REDACTIONS = (
     (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]+"), r"\1[REDACTED]"),
     (re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"), "[REDACTED]"),
@@ -52,17 +55,33 @@ def run_tasks(tasks: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
     results: list[dict[str, Any]] = []
     error_count = 0
 
-    print(f"Running {len(tasks)} tasks...")
+    print(DIVIDER)
+    print("VELDRA TASK RUNNER")
+    print(DIVIDER)
+    print(f"Tasks: {len(tasks)}")
+
     for task in tasks:
         task_id = task["id"].strip()
         messages = task["messages"]
         replies: list[str] = []
         message_results: list[dict[str, Any]] = []
+        task_errors = 0
+
+        print(f"\n{DIVIDER}")
+        print(f"TASK {task_id}")
+        print(DIVIDER)
 
         for index, message in enumerate(messages, start=1):
             user = message.get("user") if isinstance(message, dict) else None
             text = message.get("text") if isinstance(message, dict) else None
             error_type: str | None = None
+
+            safe_user = redact_secrets(user) if isinstance(user, str) else user
+            safe_text = redact_secrets(text) if isinstance(text, str) else text
+            turn_label = f" ({index}/{len(messages)})" if len(messages) > 1 else ""
+            user_label = safe_user.strip() if isinstance(safe_user, str) and safe_user.strip() else "unknown"
+            print(f"\nUser{turn_label} [{user_label}]:")
+            print(safe_text if isinstance(safe_text, str) else repr(safe_text), flush=True)
 
             if not isinstance(user, str) or not user.strip():
                 reply = "Error: message user must be a non-empty employee ID."
@@ -81,18 +100,19 @@ def run_tasks(tasks: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
             is_error = reply.startswith("Error:")
             if error_type is None and is_error:
                 error_type = "AgentResponseError"
+
+            print("\nAgent:")
+            print(reply)
+
             if is_error:
                 error_count += 1
+                task_errors += 1
                 print(
-                    f"[{task_id}] message {index}/{len(messages)} ... "
+                    f"[{task_id}] message {index}/{len(messages)}: "
                     f"ERROR ({error_type or 'AgentResponseError'})",
                     file=sys.stderr,
                 )
-            else:
-                print(f"[{task_id}] message {index}/{len(messages)} ... OK")
 
-            safe_user = redact_secrets(user) if isinstance(user, str) else user
-            safe_text = redact_secrets(text) if isinstance(text, str) else text
             replies.append(reply)
             message_results.append(
                 {
@@ -104,6 +124,13 @@ def run_tasks(tasks: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
                     **({"error_type": error_type} if error_type else {}),
                 }
             )
+
+        print(f"\n{SUBDIVIDER}")
+        if task_errors:
+            print(f"Task {task_id} finished with {task_errors} error(s)")
+        else:
+            print("Task completed")
+        print(SUBDIVIDER)
 
         results.append(
             {
@@ -146,10 +173,13 @@ def main() -> int:
         results_file.write("\n")
 
     total_replies = sum(len(task["replies"]) for task in results)
-    print(
-        f"Completed {len(results)} tasks; {total_replies} replies/results, "
-        f"{error_count} errors. Results: {args.results}"
-    )
+    print(f"\n{DIVIDER}")
+    print("RUN SUMMARY")
+    print(DIVIDER)
+    print(f"Tasks   : {len(results)}")
+    print(f"Messages: {total_replies}")
+    print(f"Errors  : {error_count}")
+    print(f"Results : {args.results}")
     return 0 if error_count == 0 else 1
 
 
