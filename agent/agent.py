@@ -21,7 +21,7 @@ GEMINI_OPENAI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/opena
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 GEMINI_MAX_RETRIES = 2
 GEMINI_MIN_REQUEST_INTERVAL_SECONDS = 4.2
-MAX_TOOL_ITERATIONS = 8
+MAX_TOOL_ITERATIONS = 14
 MAX_TOOL_CALLS = 20
 MAX_TOOL_RESULT_CHARS = 16000
 TRACE_FILE = Path(__file__).resolve().parents[1] / "traces" / "agent.jsonl"
@@ -745,7 +745,6 @@ def action_ready_workflows(state: dict[str, Any]) -> list[str]:
     observations = state["observations"]
     has_service = bool(observations.get("service"))
     operational_evidence = {"query_metrics", "search_logs"}
-    targeted_evidence = operational_evidence | {"get_alert"}
     ready = []
     for action in state["requested_actions"]:
         supported = False
@@ -757,7 +756,7 @@ def action_ready_workflows(state: dict[str, Any]) -> list[str]:
         elif action in {"restart", "fix"}:
             supported = (
                 has_service
-                and bool(tools.intersection(targeted_evidence))
+                and bool(tools.intersection(operational_evidence))
             )
         elif action == "scale":
             supported = has_service and "query_metrics" in tools
