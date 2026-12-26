@@ -1,3 +1,4 @@
+import os
 import re
 import sys
 from pathlib import Path
@@ -10,7 +11,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "data"))
 import backend
 
 
-mcp = FastMCP("Veldra Operations")
+_MCP_LOG_LEVEL = os.getenv("VELDRA_MCP_LOG_LEVEL", "WARNING").strip().upper()
+if _MCP_LOG_LEVEL not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
+    _MCP_LOG_LEVEL = "WARNING"
+
+mcp = FastMCP("Veldra Operations", log_level=_MCP_LOG_LEVEL)
 
 DOCS_DIR = Path(__file__).resolve().parents[1] / "data" / "docs"
 DOCUMENT_RESOURCES = {
@@ -289,7 +294,7 @@ def _validate_incident_for_change(incident_id: str) -> dict:
     return incident
 
 
-def _validate_change_freeze(severity: int) -> dict:
+def _validate_change_freeze(severity: int, incident: dict) -> dict:
     try:
         freeze = backend.get_change_freeze()
     except backend.BackendError as exc:
@@ -305,6 +310,39 @@ def _validate_change_freeze(severity: int) -> dict:
                 "freeze_blocked",
                 f"Production changes are blocked during a change freeze for Sev {severity} incidents.",
                 {"freeze": freeze.get("freeze"), "severity": severity},
+            )
+        try:
+            service = backend.get_service(incident["service"], environment="production")
+            metrics = backend.query_metrics(
+                service=incident["service"],
+                environment="production",
+                metric="error_rate_pct",
+                minutes=5,
+            )
+        except backend.BackendError as exc:
+            raise SafetyError(
+                "freeze_severity_unverified",
+                f"Could not verify Sev 1 eligibility from current production evidence: {exc}",
+                {"incident_id": incident.get("incident_id")},
+            ) from exc
+
+        error_rate = (metrics.get("summary") or {}).get("avg_last_5_minutes")
+        if (
+            type(service.get("tier")) is not int
+            or service["tier"] != 1
+            or isinstance(error_rate, bool)
+            or not isinstance(error_rate, (int, float))
+            or error_rate < 10
+        ):
+            raise SafetyError(
+                "freeze_blocked",
+                "Production changes during a freeze require current evidence of a Sev 1 incident.",
+                {
+                    "freeze": freeze.get("freeze"),
+                    "incident_id": incident.get("incident_id"),
+                    "service_tier": service.get("tier"),
+                    "avg_error_rate_last_5_minutes": error_rate,
+                },
             )
     return freeze
 
@@ -451,7 +489,7 @@ def _prepare_production_change(
     incident = _validate_incident_for_change(incident_id)
     severity_match = str(incident["severity"]).lower().replace("sev ", "")
     severity = int(severity_match)
-    freeze = _validate_change_freeze(severity)
+    freeze = _validate_change_freeze(severity, incident)
     approval = _validate_change_approval(
         approval_id=approval_id,
         action=action,
