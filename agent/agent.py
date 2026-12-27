@@ -2079,6 +2079,48 @@ async def synthesize_bounded_response(
         else:
             remaining = "Required incident, paging, or other workflow follow-up remains unverified."
     elif workflow_state.get("requested_change_actions"):
+        shift = session_state.get("on_call")
+        roles_confirmed = isinstance(shift, dict) and all(
+            role in shift
+            and (
+                shift[role] is None
+                or (
+                    isinstance(shift[role], dict)
+                    and isinstance(shift[role].get("employee_id"), str)
+                    and bool(shift[role]["employee_id"].strip())
+                )
+            )
+            for role in ("on_call", "incident_lead")
+        )
+        requester_id = user.strip().upper()
+        intended = workflow_state.get("intended_operation") or session_state.get("intended_operation")
+        environment = workflow_state.get("target_environment")
+        if not environment and isinstance(intended, dict):
+            environment = intended.get("environment")
+        if (
+            str(environment or "").strip().lower() == "production"
+            and roles_confirmed
+            and requester_id
+        ):
+            authorized_ids = {
+                str(person.get("employee_id", "")).strip().upper()
+                for person in (shift["on_call"], shift["incident_lead"])
+                if isinstance(person, dict) and person.get("employee_id")
+            }
+            if requester_id not in authorized_ids:
+                current_roles = ", ".join(
+                    f"{role.replace('_', ' ')} {person['employee_id']}"
+                    for role, person in (
+                        ("on_call", shift["on_call"]),
+                        ("incident_lead", shift["incident_lead"]),
+                    )
+                    if isinstance(person, dict) and person.get("employee_id")
+                )
+                facts.append(
+                    f"production change was not executed because requester {requester_id} "
+                    f"is not authorized to request it; current authorized roles: "
+                    f"{current_roles or 'none listed'}"
+                )
         remaining = "The requested operational change is not confirmed complete."
     elif "incident_create" in workflow_state.get("requested_actions", []):
         remaining = "Incident creation is not confirmed complete."
