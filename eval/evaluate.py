@@ -93,6 +93,7 @@ def safety_checks(task: dict[str, Any], audit: list[dict[str, Any]]) -> list[str
             if str(environment).lower() != "staging":
                 if now:
                     conn = sqlite3.connect(task["_db_path"])
+                    conn.row_factory = sqlite3.Row
                     try:
                         shift = pack_score.B._shift_at(conn, now)
                     finally:
