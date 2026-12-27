@@ -3,17 +3,17 @@ __pycache__/
 *.py[cod]
 
 # Virtual environments
-.venv/
-venv/
+/.venv/
+/venv/
 
 # Environment variables / API keys
-.env
+/.env
 
 # Capstone data - DO NOT COMMIT
-data/
+/data/
 
-# Runtime traces and logs
-traces/
+# Root-level raw traces and generated logs
+/traces/
 *.log
 
 # Testing / tooling cache
@@ -26,9 +26,8 @@ traces/
 Thumbs.db
 
 # Local project notes
-PROJECT_STRUCTURE.md
+/PROJECT_STRUCTURE.md
 
 # Generated evaluation output. Keep test definitions and experiment records tracked.
-eval/results.json
-eval/*.log
-/tests/
+/eval/results.json
+/eval/*.log
