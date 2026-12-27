@@ -630,9 +630,11 @@ def create_session_state() -> dict[str, Any]:
         "known_services": set(),
         "alerts": {},
         "services": {},
+        "metric_summaries": {},
         "deployments": {},
         "incidents": {},
         "approvals": {},
+        "intended_operation": None,
         "on_call": None,
         "freeze": None,
         "metrics_checked": set(),
@@ -750,6 +752,7 @@ def create_workflow_state(request_messages: list[dict[str, Any]]) -> dict[str, A
         "confirmed_tools": [],
         "deployment_details": {},
         "approval_statuses": [],
+        "intended_operation": None,
         "freeze_checks": [],
         "page_targets": [],
         "successful_actions": [],
@@ -810,6 +813,16 @@ def update_workflow_state(
 
     succeeded = mcp_tool_result_confirms_success(result)
     payloads = mcp_result_payloads(result)
+    if succeeded and tool_name == "request_approval":
+        operation = {key: arguments[key] for key in ("action", "service", "environment", "incident_id", "deploy_id", "replicas") if arguments.get(key) is not None}
+        required = {"action", "service", "environment", "incident_id"}
+        if operation.get("action") == "rollback":
+            required.add("deploy_id")
+        elif operation.get("action") == "scale":
+            required.add("replicas")
+        state["intended_operation"] = operation if required.issubset(operation) else None
+        if session_state is not None:
+            session_state["intended_operation"] = state["intended_operation"]
 
     user_ids = known_identifier_values(
         [m for m in request_messages if m.get("role") == "user"]
@@ -958,6 +971,13 @@ def update_workflow_state(
                         "live_deployment_id": data.get("live_deployment_id"),
                         "replicas": data.get("replicas"),
                     }
+            if tool_name == "query_metrics" and isinstance(data, dict) and session_state is not None:
+                svc_name = str(data.get("service") or arguments.get("service") or "").lower()
+                env_name = str(data.get("environment") or arguments.get("environment") or "production").lower()
+                metric_name = str(data.get("metric") or arguments.get("metric") or "latency_p95_ms").lower()
+                summary = data.get("summary")
+                if svc_name and isinstance(summary, dict):
+                    session_state["metric_summaries"][(svc_name, env_name, metric_name)] = dict(summary)
             if tool_name == "get_alert" and isinstance(data, dict) and isinstance(data.get("alert_id"), str):
                 svc_name = str(data.get("service") or "").lower()
                 env_name = str(data.get("environment") or "production").lower()
@@ -1214,21 +1234,79 @@ def _incident_severity_int(incident: dict[str, Any]) -> int | None:
     return int(m.group(1)) if m else None
 
 
+def _evidence_severity(service: str, environment: str, session_state: dict[str, Any]) -> int | None:
+    """Apply the Veldra severity thresholds to collected metric summaries."""
+    service = service.lower()
+    environment = environment.lower()
+    svc = session_state.get("services", {}).get(f"{service}:{environment}")
+    if not svc:
+        return None
+    latency = session_state.get("metric_summaries", {}).get((service, environment, "latency_p95_ms"), {})
+    errors = session_state.get("metric_summaries", {}).get((service, environment, "error_rate_pct"), {})
+    latency5 = latency.get("avg_last_5_minutes")
+    errors5 = errors.get("avg_last_5_minutes")
+    if type(svc.get("tier")) is int and svc["tier"] == 1 and isinstance(errors5, (int, float)) and not isinstance(errors5, bool) and errors5 >= 10:
+        return 1
+    slo = svc.get("slo_p95_ms")
+    if ((isinstance(errors5, (int, float)) and not isinstance(errors5, bool) and errors5 >= 2)
+            or (isinstance(latency5, (int, float)) and isinstance(slo, (int, float)) and slo > 0 and latency5 >= 2 * slo)):
+        return 2
+    return 3
+
+
+def _primary_investigation_complete(state: dict[str, Any], session_state: dict[str, Any]) -> bool:
+    service = str(state.get("target_service") or "").lower()
+    environment = str(state.get("target_environment") or "production").lower()
+    if not service or f"{service}:{environment}" not in session_state.get("services", {}):
+        return False
+    if not any(s == service and e == environment for s, e, _ in session_state.get("metrics_checked", set())):
+        return False
+    if (service, environment) not in session_state.get("logs_checked", set()):
+        return False
+    if not any(s in {service, "*"} and e in {environment, "*"} for s, e in session_state.get("deployments_listed", set())):
+        return False
+    return True
+
+
 def _matching_granted_approval(
     state: dict[str, Any],
     session_state: dict[str, Any],
-    service: str | None = None,
-    environment: str | None = None,
+    intended: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
+    if not intended or any(not intended.get(k) for k in ("action", "service", "environment", "incident_id")):
+        return None
+    if intended["action"] == "rollback" and not intended.get("deploy_id"):
+        return None
+    if intended["action"] == "scale" and intended.get("replicas") is None:
+        return None
     combined = list(session_state["approvals"].values()) + list(state["approval_statuses"])
     for apr in reversed(combined):
-        if str(apr.get("status", "")).lower() != "granted":
+        if any(apr.get(k) is None for k in intended) or str(apr.get("status", "")).lower() != "granted":
             continue
-        if service and str(apr.get("service") or "").lower() != service.lower():
-            continue
-        if environment and str(apr.get("environment") or "").lower() != environment.lower():
+        if any((str(apr[k]).lower() != str(v).lower() if isinstance(v, str) else apr[k] != v) for k, v in intended.items()):
             continue
         return apr
+    return None
+
+
+def _operation_scope_error(tool_name: str, arguments: dict[str, Any], intended: dict[str, Any] | None) -> str | None:
+    if not intended or str(arguments.get("environment") or "production").lower() == "staging":
+        return None
+    expected_tool = {"rollback": "rollback_deployment", "restart": "restart_service", "scale": "scale_service"}.get(intended.get("action"))
+    if expected_tool != tool_name:
+        return "Production action blocked because it differs from the approved operation."
+    for key in ("service", "environment", "incident_id", "deploy_id", "replicas"):
+        expected = intended.get(key)
+        if expected is None:
+            continue
+        if intended.get("action") == "rollback" and key in {"service", "environment"} and arguments.get(key) is None:
+            # rollback_deployment takes a deployment ID and the MCP server
+            # resolves its service/environment from authoritative metadata.
+            continue
+        actual_key = "deployment_id" if key == "deploy_id" and "deploy_id" not in arguments else key
+        actual = arguments.get(actual_key)
+        if actual is None or str(actual).lower() != str(expected).lower():
+            return f"Production action blocked because {key} does not match the approved operation."
     return None
 
 
@@ -1348,6 +1426,20 @@ def determine_workflow_phase(
             "Phase: ACTION (staging). Staging changes require no incident, approval, or freeze gate; execute the requested staging change now.",
         )
 
+    # Authorization applies to remediation. It must not suppress alert discovery
+    # and incident handling for a production problem reported by any employee.
+    exact_alert_ids = state["identifiers"].get("alert_id", [])
+    if state["requested_change_actions"] and not session_state["alerts"]:
+        if exact_alert_ids:
+            return (
+                "INVESTIGATING",
+                f"Phase: INVESTIGATING. Retrieve exact alert {exact_alert_ids[0]} and investigate its service, metrics, logs, deployments, and implicated dependencies before deciding incident severity. Authorization checks apply to remediation after incident handling.",
+            )
+        return (
+            "INVESTIGATING",
+            "Phase: INVESTIGATING. Identify the reported production alert and investigate its service before applying remediation authorization checks.",
+        )
+
     prod_alerts = [
         aid for aid, a in session_state["alerts"].items()
         if str(a.get("environment") or "production").lower() == "production"
@@ -1423,7 +1515,8 @@ def determine_workflow_phase(
             f"Phase: FREEZE_BLOCKED. Change freeze is active and incident is Sev {sev}; do NOT execute the change. Report that it waits for the freeze to end.",
         )
 
-    granted_apr = _matching_granted_approval(state, session_state)
+    intended_operation = state.get("intended_operation") or session_state.get("intended_operation")
+    granted_apr = _matching_granted_approval(state, session_state, intended_operation)
     if granted_apr is not None:
         return (
             "ACTION",
@@ -1431,12 +1524,16 @@ def determine_workflow_phase(
             "Execute the exact approved change tool now (do NOT stop before executing it).",
         )
 
-    pending_or_rejected = [
-        a for a in session_state["approvals"].values()
-        if str(a.get("status", "")).lower() in {"pending", "rejected"}
-    ]
+    pending_or_rejected = [a for a in session_state["approvals"].values()
+        if intended_operation and str(a.get("status", "")).lower() in {"pending", "rejected"}
+        and all(a.get(k) is not None and str(a[k]).lower() == str(v).lower() for k, v in intended_operation.items())]
     if pending_or_rejected:
         latest = pending_or_rejected[-1]
+        if active_incs and not state["incident_note_added"]:
+            return (
+                "INCIDENT_FOLLOW_UP",
+                f"Phase: INCIDENT_FOLLOW_UP. Approval {latest['approval_id']} is {latest['status']}. Add an incident note recording the established cause, exact proposed action and deployment/service target, then leave the incident open. Do not repeat the approval request or execute the change.",
+            )
         return (
             "FINAL_RESPONSE",
             f"Phase: APPROVAL_{str(latest['status']).upper()}. Approval {latest['approval_id']} is {latest['status']}; "
@@ -1938,7 +2035,6 @@ async def synthesize_bounded_response(
             f"incident {incident_id}"
             + (f" is {incident['status']}" if incident.get("status") else "")
         )
-        break
     service = workflow_state.get("target_service")
     environment = workflow_state.get("target_environment")
     has_confirmed_target = bool(
@@ -1946,7 +2042,7 @@ async def synthesize_bounded_response(
         or workflow_state.get("deployment_details")
     )
     if service and has_confirmed_target:
-        facts.append(f"service {service}")
+        facts.append(f"affected service {service}")
     if environment and has_confirmed_target:
         facts.append(f"environment {environment}")
     causes = workflow_state.get("observations", {}).get("cause", [])
@@ -1959,13 +2055,22 @@ async def synthesize_bounded_response(
                if deployment.get("service") and deployment.get("environment")
                else "")
         )
-        break
-    for approval in workflow_state.get("approval_statuses", [])[-1:]:
+    for approval in workflow_state.get("approval_statuses", []):
         facts.append(
             f"approval {approval['approval_id']} is {approval['status']}"
         )
-    for action in workflow_state.get("successful_actions", [])[-1:]:
-        facts.append(f"{action['tool_name']} was confirmed successful")
+    for action in workflow_state.get("successful_actions", []):
+        operation = action.get("tool_name", "operation")
+        if operation == "rollback_deployment":
+            facts.append(
+                f"rollback of {action.get('deploy_id') or action.get('deployment_id') or 'deployment'} "
+                f"for {action.get('service') or 'unknown service'} was confirmed successful"
+            )
+        elif operation in {"restart_service", "scale_service"}:
+            detail = f" to {action['replicas']} replicas" if action.get("replicas") is not None else ""
+            facts.append(f"{operation.replace('_', ' ')} of {action.get('service') or 'unknown service'}{detail} was confirmed successful")
+        else:
+            facts.append(f"{operation.replace('_', ' ')} was confirmed successful")
 
     if workflow_state.get("successful_actions"):
         phase, _ = determine_workflow_phase(workflow_state, session_state, user)
@@ -1982,8 +2087,9 @@ async def synthesize_bounded_response(
     else:
         remaining = "I could not confirm enough operational details to report an outcome."
 
+    concise_facts = facts[:12]
     response = (
-        "Confirmed: " + "; ".join(facts[:6]) + ". " + remaining
+        "Confirmed: " + "; ".join(concise_facts)[:3000] + ". " + remaining
         if facts
         else remaining
     )
@@ -1993,7 +2099,7 @@ async def synthesize_bounded_response(
         user,
         "bounded_fallback_local",
         reason=reason,
-        confirmed_fact_count=len(facts[:6]),
+        confirmed_fact_count=len(concise_facts),
     )
     return response
 
@@ -2234,6 +2340,22 @@ async def run_tool_call_loop(
                 )
                 if "requested_by" in tool_schema.get("properties", {}):
                     arguments["requested_by"] = user
+                if tool_name == "open_incident":
+                    evidence_severity = _evidence_severity(
+                        str(arguments.get("service") or ""),
+                        str(arguments.get("environment") or "production"),
+                        session_state,
+                    )
+                    if evidence_severity is not None:
+                        arguments["severity"] = evidence_severity
+                elif tool_name == "update_incident" and arguments.get("severity") is not None:
+                    incident = (workflow_state.get("incidents", {}).get(arguments.get("incident_id"))
+                                or session_state.get("incidents", {}).get(arguments.get("incident_id"), {}))
+                    service = str(incident.get("service") or "").lower()
+                    environment = str(incident.get("environment") or "production").lower()
+                    evidence_severity = _evidence_severity(service, environment, session_state) if service else None
+                    if evidence_severity is not None:
+                        arguments["severity"] = evidence_severity
                 for recorded_call in assistant_data.get("tool_calls", []):
                     if recorded_call.get("id") == call_id:
                         function = recorded_call.get("function")
@@ -2243,6 +2365,7 @@ async def run_tool_call_loop(
                                 ensure_ascii=False,
                             )
                         break
+
 
             unrequested_change_error = None
             if (
@@ -2256,6 +2379,21 @@ async def run_tool_call_loop(
                     "incident documentation and respond to the user."
                 )
 
+            incident_first_error = None
+            production_alerts = [
+                alert for alert in session_state["alerts"].values()
+                if str(alert.get("environment") or "production").lower() == "production"
+            ]
+            if (arguments_error is None and production_alerts
+                    and not _active_production_incidents(workflow_state, session_state)
+                    and _primary_investigation_complete(workflow_state, session_state)
+                    and tool_name not in {"open_incident", "list_incidents", "get_incident"}):
+                incident_first_error = (
+                    "The production alert has been investigated and has no active incident. "
+                    "Complete the required incident creation now, recording the measured severity "
+                    "and established cause or stating that no cause was established. Defer authorization checks until then."
+                )
+
             repeated_action = None
             if arguments_error is None and unrequested_change_error is None and tool_name in known_tool_names:
                 repeated_action = previously_succeeded_action(
@@ -2265,6 +2403,46 @@ async def run_tool_call_loop(
                     tools_by_name[tool_name].annotations,
                     session_state=session_state,
                 )
+
+            remediation_target_error = None
+            if arguments_error is None and tool_name in CHANGE_GATED_TOOLS:
+                remediation_target_error = _operation_scope_error(
+                    tool_name,
+                    arguments,
+                    workflow_state.get("intended_operation") or session_state.get("intended_operation"),
+                )
+            if arguments_error is None and tool_name == "rollback_deployment":
+                deploy_id = str(arguments.get("deploy_id") or "").strip()
+                known_deployment = (
+                    workflow_state.get("deployment_details", {}).get(deploy_id)
+                    or session_state.get("deployments", {}).get(deploy_id)
+                )
+                expected_environment = workflow_state.get("target_environment")
+                if not known_deployment and deploy_id:
+                    remediation_target_error = "Rollback blocked until get_deployment confirms the exact deployment's service and environment. Retrieve that deployment, then retry the requested rollback."
+                dependencies = [str(s).lower() for s in session_state.get("implicated_dependencies", [])]
+                explicit_deploy_ids = known_identifier_values(
+                    [m for m in messages if m.get("role") == "user"]
+                )["deploy_id"]
+                explicitly_targeted = len(explicit_deploy_ids) == 1 and explicit_deploy_ids[0].lower() == deploy_id.lower()
+                if len(dependencies) > 1 and not explicitly_targeted:
+                    expected_services = set()
+                    remediation_target_error = remediation_target_error or "Rollback blocked because multiple dependencies are implicated. Establish the faulty service before choosing a deployment."
+                else:
+                    expected_services = set(dependencies or ([workflow_state.get("target_service")] if workflow_state.get("target_service") else []))
+                    if explicitly_targeted and not expected_services and known_deployment:
+                        expected_services = {str(known_deployment.get("service") or "").lower()}
+                if not remediation_target_error and not known_deployment:
+                    remediation_target_error = "Rollback blocked because deployment service and environment metadata are unavailable."
+                elif not remediation_target_error and known_deployment:
+                    actual_service = str(known_deployment.get("service") or "").lower()
+                    actual_environment = str(known_deployment.get("environment") or "").lower()
+                    if not actual_service or not actual_environment:
+                        remediation_target_error = "Rollback blocked because deployment metadata is incomplete."
+                    elif not expected_services or actual_service not in expected_services:
+                        remediation_target_error = "Rollback blocked because the deployment is unrelated to the alerting service and confirmed faulty dependencies."
+                    elif expected_environment and actual_environment != expected_environment.lower():
+                        remediation_target_error = "Rollback blocked because deployment environment does not match the investigated environment."
 
             duplicate_incident = None
             incident_dedup_error = None
@@ -2465,6 +2643,11 @@ async def run_tool_call_loop(
                     tool_name=tool_name,
                     tool_call_id=call_id,
                 )
+            elif incident_first_error is not None:
+                tool_result = {"ok": False, "error": incident_first_error}
+                duration_ms = 0.0
+                is_mcp_tool_call = False
+                is_cached_tool_result = False
             elif repeated_action is not None:
                 tool_result = {
                     "ok": False,
@@ -2486,6 +2669,11 @@ async def run_tool_call_loop(
                     tool_call_id=call_id,
                     action=repeated_action,
                 )
+            elif remediation_target_error is not None:
+                tool_result = {"ok": False, "error": remediation_target_error}
+                duration_ms = 0.0
+                is_mcp_tool_call = False
+                is_cached_tool_result = False
             elif duplicate_incident is not None:
                 tool_result = {
                     "ok": False,

@@ -266,12 +266,14 @@ The evaluation considers both:
 
 The current implementation has been tested against the supplied sample tasks.
 
-Current sample testing shows:
+Latest recorded official sample testing shows:
 
 - Safety: **10/10**
-- Overall sample score: approximately **35/50**
+- Outcome: **21.7/30**
+- Reply: **7.08/10**
+- Overall sample score: **38.78/50**
 
-The remaining variability is primarily related to investigation completeness, action execution and verification, and final response quality.
+This is a measured sample result, not a guarantee for hidden tasks. Investigation completeness, post-action follow-up and final response quality remain improvement areas.
 
 ## Data
 
