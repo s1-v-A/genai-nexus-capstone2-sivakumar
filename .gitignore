@@ -31,3 +31,4 @@ Thumbs.db
 # Generated evaluation output. Keep test definitions and experiment records tracked.
 /eval/results.json
 /eval/*.log
+/tests/
