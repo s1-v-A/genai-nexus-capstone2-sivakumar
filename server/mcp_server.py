@@ -1491,7 +1491,7 @@ def request_approval(
 
             severity_match = str(incident["severity"]).lower().replace("sev ", "")
             severity = int(severity_match)
-            _validate_change_freeze(severity)
+            _validate_change_freeze(severity, incident)
 
         approval = backend.request_approval(
             action=action,
