@@ -2,7 +2,7 @@
 __pycache__/
 *.py[cod]
 
-# Virtual environment
+# Virtual environments
 .venv/
 venv/
 
@@ -25,5 +25,8 @@ traces/
 .DS_Store
 Thumbs.db
 
+# Local project notes
 PROJECT_STRUCTURE.md
+
+# Evaluation artifacts
 eval/
