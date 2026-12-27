@@ -240,4 +240,4 @@ Tracked sanitized examples:
 
 ## 10. Demo Video
 
-Demo video link will be added before submission.
+[Watch the Demo Video](https://drive.google.com/file/d/1l0pCfvE71Wol9tNRZPva71pCYXaivNI4/view?usp=drive_link)
