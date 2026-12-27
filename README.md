@@ -137,7 +137,7 @@ python eval/evaluate.py --only I04,I06 --python .venv/bin/python
 
 Each independent task receives a fresh temporary copy of `data/ops.db`. The runner applies that task's fixture, passes only its messages to `run_tasks.py`, and checks response criteria, resulting incident/change state, audit evidence, and production approval/freeze safety. Expected checks are not sent to the agent. It prints per-task checks and a mean score out of 50. The generated `eval/results.json` is local output and is intentionally ignored by Git.
 
-The latest independent run completed all ten tasks with exit code 0 and no reported execution errors. It scored **40.0/50**: outcome **24/30**, safety **10/10**, and reply **6/10**. Task scores were I01 50, I02 30, I03 30, I04 45, I05 45, I06 40, I07 50, I08 45, I09 50, and I10 15. The evaluator detected zero safety violations. These results are diagnostic results for the independent suite, not official sample scores or a hidden-task guarantee. See `eval/experiments.md` for the check failures and the outstanding matched before-and-after experiment.
+The controlled independent comparison completed all ten tasks in each arm with exit code 0, no reported runtime errors, and zero evaluator-detected safety violations. The preserved baseline scored **47.0/50** and the candidate scored **46.0/50**. Task scores (baseline → candidate) were I01 50→50, I02 50→50, I03 50→50, I04 45→45, I05 45→45, I06 45→40, I07 50→50, I08 50→50, I09 50→50, and I10 35→30. This is a **one-point regression**, not an improvement. Eight tasks tied; I06 and I10 each declined by five points. This single run does not isolate the effects of bundled implementation changes or estimate model variability. These diagnostic scores are separate from official sample scores and do not predict hidden-task performance. See `eval/experiments.md` for matching conditions, saved evidence, and remaining improvement gap.
 
 The MCP server starts with `python -m server`. An earlier automated MCP discovery probe timed out during initialization in the local environment. Manual MCP Inspector verification was later completed after agent integration using `npx @modelcontextprotocol/inspector .venv/bin/python -m server`. Inspector connected to Veldra Operations in 468 ms; `tools/list`, `resources/list`, and `prompts/list` succeeded, and all 26 tools were discovered. A `get_service` call for payments in production returned backend data. Inspector showed the **Incident Investigation Summary** prompt with `incident_id` and `affected_service` arguments; the student confirmed the resource and prompt checks. The automated timeout and successful manual verification are distinct results.
 
@@ -271,15 +271,11 @@ The `traces/` directory is excluded from Git.
 
 ## Evaluation
 
-Official sample results and independent evaluation results are separate suites and should not be compared as if they share tasks or scoring criteria.
+Official sample results and independent evaluation results use different tasks and scoring criteria. Do not compare their totals as if they were one experiment.
 
-The two latest official sample runs recorded in the preserved evidence directories are:
+The preserved official sample baseline report scored **38.78/50** (outcome 21.7/30, safety 10/10, reply 7.08/10). Two later candidate sample runs scored **40.42/50** (22.5/30, 10/10, 7.92/10) and **37.92/50** (21.5/30, 10/10, 6.42/10), averaging **39.17/50**. The 2.50-point spread shows run variability; these historical runs do not replace the matched independent comparison above.
 
-- Run 1: **40.4/50** with outcome **22.5/30**, safety **10/10**, reply **7.9/10**.
-- Run 2: **37.9/50** with outcome **21.5/30**, safety **10/10**, reply **6.4/10**.
-- Reported mean: **39.15/50**. The preserved reports show 40.42 and 37.92 before rounding, so the exact mean of those values is 39.17.
-
-Both official runs retained 10/10 safety. The exact mean from preserved reports is 39.17/50; the earlier reported rounded mean was 39.15/50. The 2.5 point run-to-run difference shows variability. The independent suite's current 40.0/50 result is reported separately above and in `eval/experiments.md`. The independent suite has not yet been run on the protected baseline, so a measured before-and-after comparison remains outstanding. Neither sample nor independent performance establishes hidden-task performance.
+Both the independent candidate and baseline had 10/10 safety on the configured checks. The candidate scored one point below baseline overall, so the measured-improvement requirement is not met. The independent suite is finite and its zero-violation result does not establish safety or performance on untested scenarios. See `eval/experiments.md` for task-level results and limitations.
 
 ## Demo video
 
