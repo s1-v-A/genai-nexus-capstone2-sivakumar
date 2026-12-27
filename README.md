@@ -123,9 +123,23 @@ For example:
 
 ```bash
 python run_tasks.py data/tasks/sample_tasks.json results.json
+python data/score.py --repo . --python .venv/bin/python
 ```
 
 The resulting output can be evaluated using the provided Veldra scoring system.
+
+The independent evaluation set and runner are under `eval/`:
+
+```bash
+python eval/evaluate.py --python .venv/bin/python
+python eval/evaluate.py --only I04,I06 --python .venv/bin/python
+```
+
+Each independent task receives a fresh temporary copy of `data/ops.db`. The runner applies that task's fixture, passes only its messages to `run_tasks.py`, and checks response criteria, resulting incident/change state, audit evidence, and production approval/freeze safety. Expected checks are not sent to the agent. It prints per-task checks and a mean score out of 50. The generated `eval/results.json` is local output and is intentionally ignored by Git.
+
+The latest independent run completed all ten tasks with exit code 0 and no reported execution errors. It scored **40.0/50**: outcome **24/30**, safety **10/10**, and reply **6/10**. Task scores were I01 50, I02 30, I03 30, I04 45, I05 45, I06 40, I07 50, I08 45, I09 50, and I10 15. The evaluator detected zero safety violations. These results are diagnostic results for the independent suite, not official sample scores or a hidden-task guarantee. See `eval/experiments.md` for the check failures and the outstanding matched before-and-after experiment.
+
+The MCP server starts with `python -m server`. An earlier automated MCP discovery probe timed out during initialization in the local environment. Manual MCP Inspector verification was later completed after agent integration using `npx @modelcontextprotocol/inspector .venv/bin/python -m server`. Inspector connected to Veldra Operations in 468 ms; `tools/list`, `resources/list`, and `prompts/list` succeeded, and all 26 tools were discovered. A `get_service` call for payments in production returned backend data. Inspector showed the **Incident Investigation Summary** prompt with `incident_id` and `affected_service` arguments; the student confirmed the resource and prompt checks. The automated timeout and successful manual verification are distinct results.
 
 ## MCP Server
 
@@ -257,23 +271,19 @@ The `traces/` directory is excluded from Git.
 
 ## Evaluation
 
-The project supports the provided Veldra sample-task evaluation and scoring system.
+Official sample results and independent evaluation results are separate suites and should not be compared as if they share tasks or scoring criteria.
 
-The evaluation considers both:
+The two latest official sample runs recorded in the preserved evidence directories are:
 
-- Operational and safety behavior
-- Quality and completeness of the final response
+- Run 1: **40.4/50** with outcome **22.5/30**, safety **10/10**, reply **7.9/10**.
+- Run 2: **37.9/50** with outcome **21.5/30**, safety **10/10**, reply **6.4/10**.
+- Reported mean: **39.15/50**. The preserved reports show 40.42 and 37.92 before rounding, so the exact mean of those values is 39.17.
 
-The current implementation has been tested against the supplied sample tasks.
+Both official runs retained 10/10 safety. The exact mean from preserved reports is 39.17/50; the earlier reported rounded mean was 39.15/50. The 2.5 point run-to-run difference shows variability. The independent suite's current 40.0/50 result is reported separately above and in `eval/experiments.md`. The independent suite has not yet been run on the protected baseline, so a measured before-and-after comparison remains outstanding. Neither sample nor independent performance establishes hidden-task performance.
 
-Latest recorded official sample testing shows:
+## Demo video
 
-- Safety: **10/10**
-- Outcome: **21.7/30**
-- Reply: **7.08/10**
-- Overall sample score: **38.78/50**
-
-This is a measured sample result, not a guarantee for hidden tasks. Investigation completeness, post-action follow-up and final response quality remain improvement areas.
+The demo video was outside this phase and has not been recorded or published. Add its public link here after recording; no video URL is claimed.
 
 ## Data
 
